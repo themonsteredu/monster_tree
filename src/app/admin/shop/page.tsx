@@ -1,6 +1,7 @@
 // /admin/shop — 상점 신청 관리 (원장 전용).
-// 지점의 모든 신청을 SSR 로 가져와 학생 잔액과 함께 표시. 승인/상태변경/취소는 ShopAdminClient.
+// 지점의 최근 신청 최대 300건을 SSR 로 가져와 학생 잔액과 함께 표시. 승인/상태변경/취소는 ShopAdminClient.
 
+import Link from "next/link";
 import { isAdminAuthenticated } from "../auth";
 import { LoginForm } from "../LoginForm";
 import { AdminHeader } from "../AdminHeader";
@@ -10,6 +11,7 @@ import { loadShopSettings } from "@/lib/shop-settings";
 import type { ShopRequest } from "@/lib/types";
 import { ShopAdminClient, type ShopRequestRow } from "./ShopAdminClient";
 import { ShopSettingsCard } from "./ShopSettingsCard";
+import styles from "./admin-shop.module.css";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -36,7 +38,7 @@ export default async function ShopAdminPage(
     .limit(300);
   if (branchId) query = query.eq("branch_id", branchId);
 
-  const { data } = await query;
+  const { data, error } = await query;
   const requests = (data ?? []) as ShopRequest[];
 
   // 학생 잔액은 임베드 조인 대신 별도 조회 (to-one 임베드 타입 모호성 회피).
@@ -56,19 +58,27 @@ export default async function ShopAdminPage(
     ...r,
     // 실제 상품권 코드는 학생 본인 지급 내역에만 노출한다.
     admin_note: null,
-    student_balance: balanceById.get(r.student_id) ?? 0,
+    student_balance: balanceById.get(r.student_id) ?? null,
   }));
 
   const shopSettings = await loadShopSettings(branchId);
 
   return (
-    <main className="min-h-screen bg-gray-50">
-      <AdminHeader current="shop" title="🏪 상점 신청 관리" />
-
-      {/* 오픈 기간 설정 + 오픈 공지 — 지점 미선택이면 저장 시 액션이 안내 */}
-      <ShopSettingsCard initialSettings={shopSettings} />
-
-      <ShopAdminClient initialRows={rows} />
+    <main className={styles.page}>
+      <AdminHeader current="shop" title="상점 신청 관리" />
+      <div className={styles.shell}>
+        <div className={styles.topline}>
+          <ShopSettingsCard key={branchId ?? "all"} initialSettings={shopSettings} />
+          <Link className={styles.previewLink} href={branchId ? "/admin/shop-preview?branch=" + encodeURIComponent(branchId) : "/admin/shop-preview"}>
+            학생 화면 미리보기
+          </Link>
+        </div>
+        {error ? (
+          <p role="alert" className={styles.error}>신청 내역을 불러오지 못했어요. 새로고침해 주세요.</p>
+        ) : (
+          <ShopAdminClient key={branchId ?? "all"} initialRows={rows} />
+        )}
+      </div>
     </main>
   );
 }

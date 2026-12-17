@@ -1,252 +1,289 @@
 "use client";
 
-// /admin/shop 관리 UI — 신청 목록(상태 필터) + 승인(차감)/배송/전달/취소.
-
 import { useMemo, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import {
-  SHOP_STATUS_LABEL,
-  type ShopRequest,
-  type ShopRequestStatus,
-} from "@/lib/types";
+import type { ShopRequest, ShopRequestStatus } from "@/lib/types";
+import { parseGiftCardProduct } from "@/lib/shop-gift-cards";
 import {
   approveShopRequestAction,
   advanceShopStatusAction,
   cancelShopRequestAction,
   deliverGiftCardAction,
 } from "./actions";
-import { parseGiftCardProduct, giftCardStatusLabel } from "@/lib/shop-gift-cards";
+import styles from "./admin-shop.module.css";
 
-export type ShopRequestRow = ShopRequest & { student_balance: number };
+export type ShopRequestRow = ShopRequest & { student_balance: number | null };
 
-const STATUS_STYLE: Record<ShopRequestStatus, string> = {
-  requested: "bg-amber-100 text-amber-800",
-  purchased: "bg-blue-100 text-blue-700",
-  shipping: "bg-indigo-100 text-indigo-700",
-  delivered: "bg-emerald-100 text-emerald-700",
-  canceled: "bg-gray-100 text-gray-500",
+type Kind = "all" | "gift" | "product";
+type Stage = ShopRequestStatus | "payout";
+type StatusFilter = Stage | "all";
+type Run = (action: () => Promise<{ ok: boolean; message?: string }>, message: string) => void;
+
+const stages: Record<StatusFilter, string> = {
+  all: "전체",
+  requested: "승인 대기",
+  payout: "지급 대기",
+  purchased: "구매 완료",
+  shipping: "배송 중",
+  delivered: "완료",
+  canceled: "취소",
 };
 
-const FILTERS: Array<{ value: "all" | ShopRequestStatus; label: string }> = [
-  { value: "all", label: "전체" },
-  { value: "requested", label: "신청됨" },
-  { value: "purchased", label: "승인·구매완료" },
-  { value: "shipping", label: "배송중" },
-  { value: "delivered", label: "전달·지급완료" },
-  { value: "canceled", label: "취소됨" },
-];
+const filters = Object.keys(stages) as StatusFilter[];
+const requestTime = new Intl.DateTimeFormat("ko-KR", {
+  timeZone: "Asia/Seoul", year: "2-digit", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+
+function productHost(url: string) {
+  try {
+    const parsed = new URL(url);
+    return ["https:", "http:"].includes(parsed.protocol) ? parsed.host : "";
+  } catch {
+    return "";
+  }
+}
+
+function searchable(value: string) {
+  return value.toLowerCase().replace(/[\s,]+/g, "");
+}
+
+function describeRequest(row: ShopRequestRow) {
+  const gift = parseGiftCardProduct(row.product_url);
+  const host = gift ? "" : productHost(row.product_url);
+  const stage: Stage = gift && row.status === "purchased" ? "payout" : row.status;
+  const aliases = gift?.brand.id === "google-play" ? "구글 플레이" :
+    gift?.brand.id === "roblox" ? "로블록스 로블럭스" :
+    gift?.brand.id === "cu" ? "씨유" : gift?.brand.id === "gs25" ? "지에스25" : "";
+  const query = [
+    row.student_name_snapshot, gift?.label, aliases, host, row.options, row.memo,
+    row.estimated_price_won + "원", row.point_cost + "P",
+  ].map((s) => searchable(s ?? "")).join(" ");
+  return { row, gift, host, stage, query };
+}
+
+function showStage(stage: StatusFilter, kind: Kind) {
+  if (kind === "gift") return stage !== "purchased" && stage !== "shipping";
+  if (kind === "product") return stage !== "payout";
+  return true;
+}
 
 export function ShopAdminClient({ initialRows }: { initialRows: ShopRequestRow[] }) {
   const router = useRouter();
-  const [filter, setFilter] = useState<"all" | ShopRequestStatus>("all");
-  const [kind, setKind] = useState<"all" | "product" | "gift">("all");
-  const [msg, setMsg] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  const [filter, setFilter] = useState<StatusFilter>("all");
+  const [kind, setKind] = useState<Kind>("all");
+  const [search, setSearch] = useState("");
+  const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [pending, startTransition] = useTransition();
 
-  const counts = useMemo(() => {
-    const c: Record<string, number> = { all: initialRows.length };
-    for (const r of initialRows) c[r.status] = (c[r.status] ?? 0) + 1;
-    return c;
-  }, [initialRows]);
+  const items = useMemo(() => initialRows.map(describeRequest), [initialRows]);
+  const { rows, counts } = useMemo(() => {
+    const terms = search.trim().split(/\s+/).map(searchable);
+    const matches = items.filter(({ gift, query }) =>
+      (kind === "all" || (kind === "gift") === Boolean(gift)) &&
+      terms.every((term) => query.includes(term)),
+    );
+    const counts: Record<StatusFilter, number> = {
+      all: matches.length, requested: 0, payout: 0, purchased: 0, shipping: 0, delivered: 0, canceled: 0,
+    };
+    for (const item of matches) counts[item.stage]++;
+    // 완료·취소보다 처리할 신청을 먼저, 같은 단계 안에서는 최신순을 유지한다.
+    const rows = filter === "all"
+      ? matches.sort((a, b) => filters.indexOf(a.stage) - filters.indexOf(b.stage))
+      : matches.filter((item) => item.stage === filter);
+    return { rows, counts };
+  }, [items, search, kind, filter]);
 
-  const rows = useMemo(
-    () => initialRows.filter((r) => (filter === "all" || r.status === filter) && (kind === "all" || (kind === "gift") === Boolean(parseGiftCardProduct(r.product_url)))),
-    [initialRows, filter, kind],
-  );
-
-  function run(fn: () => Promise<{ ok: boolean; message?: string } & Record<string, unknown>>, okMsg: string) {
-    setErr(null);
-    setMsg(null);
+  const run: Run = (action, message) => {
+    setNotice(null);
     startTransition(async () => {
-      const res = await fn();
-      if (!res.ok) {
-        setErr(res.message ?? "처리 실패");
-        return;
+      try {
+        const result = await action();
+        setNotice({ ok: result.ok, text: result.ok ? message : result.message ?? "처리하지 못했어요." });
+        router.refresh();
+      } catch {
+        setNotice({ ok: false, text: "처리 결과를 확인하지 못했어요. 새로고침 후 상태를 확인해 주세요." });
       }
-      setMsg(okMsg);
-      router.refresh();
     });
-  }
+  };
 
   return (
-    <div className="max-w-3xl mx-auto px-4 py-5">
-      <div className="flex flex-wrap gap-1.5 mb-3" role="group" aria-label="상품 유형">
-        {([{id: "all", label: "전체 유형"}, {id: "product", label: "일반 상품"}, {id: "gift", label: "상품권 · 기프트카드"}] as const).map((k) => (
-          <button key={k.id} type="button" aria-pressed={kind === k.id} onClick={() => setKind(k.id)} className={`px-3 py-1.5 rounded-full text-sm font-semibold border ${kind === k.id ? "bg-amber-500 border-amber-500 text-white" : "bg-white border-gray-200 text-gray-600"}`}>{k.label}</button>
-        ))}
+    <section className={styles.requests} aria-label="신청 내역">
+      <div className={styles.heading}>
+        <h2>신청 내역</h2>
+        <span>최근 신청 최대 300건 기준</span>
       </div>
-      {/* 필터 */}
-      <div className="flex flex-wrap gap-1.5 mb-4">
-        {FILTERS.map((f) => (
-          <button
-            key={f.value}
-            onClick={() => setFilter(f.value)}
-            className={`px-3 py-1.5 rounded-full text-sm font-semibold transition ${
-              filter === f.value
-                ? "bg-gray-900 text-white"
-                : "bg-white text-gray-600 border border-gray-200 hover:bg-gray-100"
-            }`}
-          >
-            {f.label}
-            <span className="ml-1 opacity-70">{counts[f.value] ?? 0}</span>
+      <div className={styles.toolbar}>
+        <input type="search" value={search} aria-label="신청 검색"
+          placeholder="학생 이름, 상품명, 금액 검색" onChange={(e) => setSearch(e.target.value)} />
+        <select aria-label="상품 유형" value={kind} onChange={(e) => {
+          const next = e.target.value as Kind;
+          setKind(next);
+          if (!showStage(filter, next)) setFilter("all");
+        }}>
+          <option value="all">모든 상품</option>
+          <option value="gift">상품권</option>
+          <option value="product">일반 상품</option>
+        </select>
+      </div>
+      <div className={styles.stages} role="group" aria-label="처리 상태">
+        {filters.filter((stage) => showStage(stage, kind)).map((stage) => (
+          <button type="button" key={stage} aria-pressed={stage === filter}
+            onClick={() => setFilter(stage)}>
+            {stages[stage]} <strong>{counts[stage]}</strong>
           </button>
         ))}
       </div>
 
-      {(msg || err) && (
-        <div
-          className={`mb-3 rounded-lg px-3 py-2 text-sm font-semibold ${
-            err ? "bg-rose-50 text-rose-700" : "bg-emerald-50 text-emerald-700"
-          }`}
-        >
-          {err ?? msg}
+      {notice && (
+        <div className={styles.toast} role={notice.ok ? "status" : "alert"} data-error={!notice.ok}>
+          <span>{notice.text}</span>
+          <button type="button" onClick={() => setNotice(null)}>닫기</button>
         </div>
       )}
-
-      {rows.length === 0 ? (
-        <div className="bg-white rounded-xl border border-gray-100 p-10 text-center text-sm text-gray-400">
-          해당 상태의 신청이 없어요.
-        </div>
-      ) : (
-        <ul className="space-y-3">
-          {rows.map((r) => (
-            <RequestCard key={r.id} row={r} pending={pending} run={run} />
+      {rows.length ? (
+        <ul className={styles.list} aria-busy={pending}>
+          {rows.map((item) => (
+            <RequestCard key={item.row.id + item.row.status} item={item} pending={pending} run={run} />
           ))}
         </ul>
+      ) : (
+        <div className={styles.empty}>
+          <p>{initialRows.length ? "조건에 맞는 신청이 없어요." : "아직 신청 내역이 없어요."}</p>
+          {(search || filter !== "all" || kind !== "all") && (
+            <button type="button" className={styles.secondary}
+              onClick={() => { setSearch(""); setKind("all"); setFilter("all"); }}>
+              조건 초기화
+            </button>
+          )}
+        </div>
       )}
-    </div>
+    </section>
   );
 }
 
-function RequestCard({
-  row,
-  pending,
-  run,
-}: {
-  row: ShopRequestRow;
+function RequestCard({ item, pending, run }: {
+  item: ReturnType<typeof describeRequest>;
   pending: boolean;
-  run: (
-    fn: () => Promise<{ ok: boolean; message?: string } & Record<string, unknown>>,
-    okMsg: string,
-  ) => void;
+  run: Run;
 }) {
-  const gift = parseGiftCardProduct(row.product_url);
-  const [finalCost, setFinalCost] = useState<number>(row.point_cost);
+  const { row, stage, gift, host } = item;
+  const [price, setPrice] = useState(String(row.point_cost));
+  const [showCode, setShowCode] = useState(false);
   const [code, setCode] = useState("");
-  const cost = gift?.pointCost ?? finalCost;
+  const cost = gift?.pointCost ?? Number(price);
+  const name = row.student_name_snapshot || "이름 미등록";
+  const title = gift?.label ?? ((host || "일반 상품") + " · " + row.estimated_price_won.toLocaleString("ko-KR") + "원");
+  const description = name + " · " + title;
+  const validCost = Number.isSafeInteger(cost) && cost > 0;
+  const lowBalance = row.student_balance !== null && validCost && cost > row.student_balance;
+  const active = stage !== "canceled" && stage !== "delivered";
+  const label = stage === "delivered" ? (gift ? "지급 완료" : "전달 완료") : stages[stage];
+
+  function approve() {
+    if (!validCost || lowBalance || !confirm(description + "\n" + cost + "P를 차감하고 승인할까요?")) return;
+    run(() => approveShopRequestAction({ id: row.id, finalPointCost: cost }),
+      name + " 학생의 신청을 승인하고 " + cost + "P를 차감했어요.");
+  }
+
+  function deliver(method: "code" | "direct") {
+    const value = method === "code" ? code.trim() : undefined;
+    if (method === "code" && !value) return;
+    const question = value
+      ? "입력한 코드를 이 학생의 신청 내역에 지급할까요?"
+      : "이 학생에게 상품권을 직접 전달했나요? 전달 완료로 처리할까요?";
+    if (!confirm(description + "\n" + question + "\n완료 후에는 포인트를 환불할 수 없어요.")) return;
+    run(() => deliverGiftCardAction({ id: row.id, code: value }), description + " 지급을 완료했어요.");
+  }
+
+  function cancel() {
+    const question = row.point_log_id && row.status !== "requested"
+      ? "신청을 취소하고 " + row.point_cost + "P를 돌려줄까요?"
+      : "이 신청을 취소할까요?";
+    if (!confirm(description + "\n" + question)) return;
+    run(() => cancelShopRequestAction({ id: row.id }), name + " 학생의 신청을 취소했어요.");
+  }
 
   return (
-    <li className="bg-white rounded-xl border border-gray-100 p-4 shadow-sm">
-      <div className="flex items-center justify-between gap-2 mb-2">
-        <div className="flex items-center gap-2">
-          <span
-            className={`px-2 py-0.5 rounded-full text-xs font-bold ${STATUS_STYLE[row.status]}`}
-          >
-            {gift ? giftCardStatusLabel(row.status) : SHOP_STATUS_LABEL[row.status]}
-          </span>
-          <span className="font-bold text-gray-900">{row.student_name_snapshot}</span>
-          <span className="text-xs text-gray-400">잔액 {row.student_balance}P</span>
+    <li className={styles.card}>
+      <div className={styles.who}>
+        <div className={styles.identity}>
+          <span className={styles.status} data-stage={stage}>{label}</span>
+          <strong>{name}</strong>
         </div>
-        <span className="text-sm font-bold text-amber-700">{row.point_cost}P</span>
+        <time dateTime={row.requested_at}>{requestTime.format(new Date(row.requested_at))} 신청</time>
       </div>
 
-      {gift ? <p className="font-bold text-sm text-gray-900 mb-1">{gift.label}</p> : (
-        <a href={row.product_url} target="_blank" rel="noopener noreferrer" className="block text-sm text-blue-600 underline break-all mb-1">{row.product_url}</a>
-      )}
-      <p className="text-xs text-gray-500">
-        예상 {row.estimated_price_won.toLocaleString()}원
-        {row.options ? ` · 옵션: ${row.options}` : ""}
-      </p>
-      {row.memo && <p className="text-xs text-gray-500 mt-0.5">메모: {row.memo}</p>}
-      <p className="text-[11px] text-gray-400 mt-1">
-        {new Date(row.requested_at).toLocaleString("ko-KR")} 신청
-      </p>
+      <div className={styles.product}>
+        {gift ? <strong>{gift.label}</strong> : host ? (
+          <a href={row.product_url} target="_blank" rel="noopener noreferrer" title={row.product_url}>
+            <span>{host}</span> 상품 보기 ↗
+          </a>
+        ) : <strong>상품 링크 확인 필요</strong>}
+        {!gift && <p>예상 {row.estimated_price_won.toLocaleString("ko-KR")}원</p>}
+        {row.options && <p>옵션 {row.options}</p>}
+        {row.memo && <p>메모 {row.memo}</p>}
+      </div>
 
-      {/* 액션 */}
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        {row.status === "requested" && (
-          <>
-            {!gift && <div className="flex items-center gap-1">
-              <span className="text-xs text-gray-500">최종</span>
-              <input
-                type="number"
-                value={finalCost}
-                min={0}
-                onChange={(e) => setFinalCost(Math.max(0, Math.trunc(Number(e.target.value) || 0)))}
-                className="w-20 px-2 py-1 rounded-lg border border-gray-200 text-sm"
-              />
-              <span className="text-xs text-gray-500">P</span>
-            </div>}
-            <button
-              disabled={pending}
-              onClick={() => {
-                if (!confirm(`${row.student_name_snapshot} 학생에게서 ${cost}P를 차감하고 승인할까요?`)) return;
-                run(
-                  () => approveShopRequestAction({ id: row.id, finalPointCost: cost }),
-                  "승인 + 차감 완료",
-                );
-              }}
-              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold disabled:opacity-50"
-            >
-              승인(차감)
+      <div className={styles.points}>
+        <strong>{row.point_cost.toLocaleString("ko-KR")}P</strong>
+        <span>{row.student_balance === null ? "잔액 확인 불가" : "잔액 " + row.student_balance.toLocaleString("ko-KR") + "P"}</span>
+      </div>
+
+      {active && (
+        <div className={styles.actions}>
+          {stage === "requested" && (
+            <>
+              {!gift && (
+                <label className={styles.cost}>최종
+                  <input type="text" inputMode="numeric" value={price} maxLength={7}
+                    aria-label={name + " 최종 차감 포인트"} disabled={pending}
+                    onChange={(e) => setPrice(e.target.value.replace(/\D/g, ""))} />P
+                </label>
+              )}
+              <button type="button" className={styles.primary} disabled={pending || !validCost || lowBalance}
+                onClick={approve}>{lowBalance ? "잔액 부족" : "승인 · 차감"}</button>
+            </>
+          )}
+          {stage === "payout" && (
+            <>
+              <button type="button" className={styles.primary} disabled={pending}
+                aria-expanded={showCode} onClick={() => setShowCode(!showCode)}>
+                {showCode ? "입력 닫기" : "코드 지급"}
+              </button>
+              {!showCode && (
+                <button type="button" className={styles.secondary} disabled={pending}
+                  onClick={() => deliver("direct")}>직접 전달 완료</button>
+              )}
+            </>
+          )}
+          {!gift && stage === "purchased" && (
+            <button type="button" className={styles.primary} disabled={pending}
+              onClick={() => run(() => advanceShopStatusAction({ id: row.id, status: "shipping" }), name + " 학생의 상품을 배송 중으로 바꿨어요.")}>
+              배송 시작
             </button>
-          </>
-        )}
+          )}
+          {!gift && stage === "shipping" && (
+            <button type="button" className={styles.primary} disabled={pending} onClick={() => {
+              if (!confirm(description + "\n학생에게 상품을 전달했나요? 완료 후에는 포인트를 환불할 수 없어요.")) return;
+              run(() => advanceShopStatusAction({ id: row.id, status: "delivered" }), name + " 학생에게 전달을 완료했어요.");
+            }}>전달 완료</button>
+          )}
+          <button type="button" className={styles.cancel} disabled={pending} onClick={cancel}>신청 취소</button>
+        </div>
+      )}
 
-        {gift && row.status === "purchased" && (
-          <div className="w-full rounded-lg border border-amber-200 bg-amber-50 p-3">
-            <label className="block text-xs font-semibold text-gray-700 mb-1">구매한 상품권 코드 (선택)</label>
-            <input value={code} onChange={(e) => setCode(e.target.value)} maxLength={200} autoComplete="off" placeholder="직접 전달했으면 비워두세요" className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 mb-2" />
-            <p className="text-xs text-gray-600 mb-2">코드는 지급 완료 후 해당 학생의 신청 내역에서만 보여요. 바코드형 상품권은 직접 전달한 뒤 완료 처리하세요.</p>
-            <button type="button" disabled={pending} onClick={() => {
-              if (!confirm(code.trim() ? "이 코드로 학생에게 지급할까요? 지급 후에는 포인트 환불이 불가능해요." : "상품권을 직접 전달하셨나요? 지급 완료할까요?")) return;
-              run(() => deliverGiftCardAction({ id: row.id, code: code.trim() || undefined }), "상품권 지급 완료");
-            }} className="px-3 py-2 rounded-lg bg-emerald-600 text-white text-sm font-bold disabled:opacity-50">상품권 지급 완료</button>
-          </div>
-        )}
-
-        {!gift && row.status === "purchased" && (
-          <button
-            disabled={pending}
-            onClick={() => run(() => advanceShopStatusAction({ id: row.id, status: "shipping" }), "배송중으로 변경")}
-            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold disabled:opacity-50"
-          >
-            배송중으로
-          </button>
-        )}
-
-        {!gift && row.status === "shipping" && (
-          <button
-            disabled={pending}
-            onClick={() => run(() => advanceShopStatusAction({ id: row.id, status: "delivered" }), "전달완료로 변경")}
-            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold disabled:opacity-50"
-          >
-            전달완료로
-          </button>
-        )}
-
-        {row.status !== "delivered" && row.status !== "canceled" && (
-          <button
-            disabled={pending}
-            onClick={() => {
-              const willRefund = row.status === "purchased" || row.status === "shipping";
-              if (
-                !confirm(
-                  willRefund
-                    ? `취소하고 ${row.point_cost}P를 학생에게 복구할까요?`
-                    : "이 신청을 취소할까요?",
-                )
-              )
-                return;
-              run(() => cancelShopRequestAction({ id: row.id }), "취소 완료");
-            }}
-            className="px-3 py-1.5 rounded-lg bg-white border border-gray-200 text-gray-600 hover:bg-rose-50 hover:text-rose-600 text-sm font-semibold disabled:opacity-50"
-          >
-            취소
-          </button>
-        )}
-      </div>
+      {stage === "payout" && showCode && (
+        <div className={styles.codeEntry}>
+          <label>상품권 코드
+            <input type="text" value={code} onChange={(e) => setCode(e.target.value)}
+              autoCapitalize="none" autoComplete="off" spellCheck={false} maxLength={200}
+              disabled={pending} placeholder="구매한 상품권 코드를 입력하세요" />
+          </label>
+          <button type="button" className={styles.primary} disabled={pending || !code.trim()}
+            onClick={() => deliver("code")}>{name} 학생에게 지급</button>
+        </div>
+      )}
     </li>
   );
 }
