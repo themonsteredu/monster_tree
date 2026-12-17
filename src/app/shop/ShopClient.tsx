@@ -214,10 +214,10 @@ export function ShopClient({
                 ))}
               </div>
               <p className="text-xs font-bold text-gray-500 mb-2">교환 금액</p>
-              <div className="grid grid-cols-2 gap-2">
+              <div className={`grid gap-2 ${brand.amounts.length === 3 ? "grid-cols-3" : "grid-cols-2"}`}>
                 {brand.amounts.map((amount) => (
-                  <button key={amount} type="button" aria-pressed={wonNum === amount} disabled={pending} onClick={() => { setPriceWon(String(amount)); setError(null); }} className={`rounded-xl border-2 p-3 text-left ${wonNum === amount ? "border-amber-500 bg-amber-50" : "border-gray-200"}`}>
-                    <span className="block font-bold text-gray-900">{amount.toLocaleString("ko-KR")}원</span>
+                  <button key={amount} type="button" aria-pressed={wonNum === amount} disabled={pending} onClick={() => { setPriceWon(String(amount)); setError(null); }} className={`rounded-xl border-2 px-1 py-3 text-center ${wonNum === amount ? "border-amber-500 bg-amber-50" : "border-gray-200"}`}>
+                    <span className="block text-sm min-[360px]:text-base font-bold text-gray-900">{amount.toLocaleString("ko-KR")}원</span>
                     <span className="text-sm text-amber-700 font-bold">{wonToPoints(amount)}P</span>
                   </button>
                 ))}

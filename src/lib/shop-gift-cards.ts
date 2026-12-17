@@ -6,8 +6,8 @@ import { wonToPoints, type ShopRequestStatus } from "./types";
 export const GIFT_CARD_BRANDS = [
   { id: "cu", label: "CU", category: "편의점", amounts: [3000, 5000], color: "#663399" },
   { id: "gs25", label: "GS25", category: "편의점", amounts: [3000, 5000], color: "#0076bb" },
-  { id: "google-play", label: "Google Play", category: "디지털", amounts: [10000, 20000], color: "#25714d" },
-  { id: "roblox", label: "Roblox", category: "디지털", amounts: [10000, 20000], color: "#333333" },
+  { id: "google-play", label: "Google Play", category: "디지털", amounts: [5000, 10000, 20000], color: "#25714d" },
+  { id: "roblox", label: "Roblox", category: "디지털", amounts: [5000, 10000, 20000], color: "#333333" },
 ] as const;
 
 export type GiftCardBrandId = (typeof GIFT_CARD_BRANDS)[number]["id"];
