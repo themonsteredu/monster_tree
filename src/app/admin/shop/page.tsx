@@ -54,6 +54,8 @@ export default async function ShopAdminPage(
 
   const rows: ShopRequestRow[] = requests.map((r) => ({
     ...r,
+    // 실제 상품권 코드는 학생 본인 지급 내역에만 노출한다.
+    admin_note: null,
     student_balance: balanceById.get(r.student_id) ?? 0,
   }));
 

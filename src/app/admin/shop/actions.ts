@@ -11,6 +11,7 @@ import { isAdminAuthenticated } from "../auth";
 import { getAdminBranchId } from "@/lib/branch";
 import { loadShopSettings } from "@/lib/shop-settings";
 import { sendAnnouncementPushes } from "@/lib/push";
+import { parseGiftCardProduct, giftCardDeliveryNote } from "@/lib/shop-gift-cards";
 import {
   kstShortDateTime,
   shopOpenState,
@@ -66,13 +67,16 @@ export async function approveShopRequestAction(args: {
     return { ok: false, message: "이미 처리된 신청이에요." };
   }
 
-  const cost =
+  const gift = parseGiftCardProduct(req.product_url);
+  const activeBranch = await getAdminBranchId();
+  if (activeBranch && req.branch_id !== activeBranch) return { ok: false, message: "다른 지점 신청이에요." };
+  const cost = gift ? gift.pointCost :
     typeof args.finalPointCost === "number" && Number.isFinite(args.finalPointCost)
       ? Math.trunc(args.finalPointCost)
       : req.point_cost;
   if (cost <= 0) return { ok: false, message: "차감 포인트가 올바르지 않아요." };
 
-  const reason = `상점 구매: ${req.product_url.slice(0, 80)}`;
+  const reason = `상점 구매: ${gift?.label ?? req.product_url.slice(0, 80)}`;
   const { data, error } = await sb.rpc("garden_shop_deduct", {
     p_student_id: req.student_id,
     p_points: cost,
@@ -92,7 +96,7 @@ export async function approveShopRequestAction(args: {
     };
   }
 
-  const { error: upErr } = await sb
+  const { data: updated, error: upErr } = await sb
     .from("shop_requests")
     .update({
       status: "purchased",
@@ -102,15 +106,49 @@ export async function approveShopRequestAction(args: {
       approved_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     })
-    .eq("id", args.id);
-  if (upErr) {
+    .eq("id", args.id)
+    .eq("status", "requested")
+    .select("id");
+  if (upErr || !updated?.length) {
     // 차감은 됐는데 상태 갱신 실패 — 차감 복구해서 정합성 유지.
-    await sb.rpc("garden_undo_log", { p_log_id: result.log_id });
-    return { ok: false, message: `상태 갱신 실패(차감 복구함): ${upErr.message}` };
+    const { error: undoError } = await sb.rpc("garden_undo_log", { p_log_id: result.log_id });
+    if (undoError) return { ok: false, message: "차감 복구에 실패했어요. 학생 포인트 내역을 확인해주세요." };
+    return { ok: false, message: upErr ? `상태 갱신 실패(차감 복구함): ${upErr.message}` : "이미 처리된 신청이에요. 추가 차감은 복구했어요." };
   }
 
   revalidateAll();
   return { ok: true, newBalance: result.new_total };
+}
+
+/** 상품권은 배송 단계 없이 지급 완료. 코드가 없으면 직접 전달한 것으로 처리한다. */
+export async function deliverGiftCardAction(args: {
+  id: string;
+  code?: string;
+}): Promise<{ ok: true } | { ok: false; message: string }> {
+  await ensureAuth();
+  if (!args.id) return { ok: false, message: "신청을 찾을 수 없어요." };
+  const sb = createSupabaseServiceClient();
+  const req = await fetchRequest(sb, args.id);
+  const branchId = await getAdminBranchId();
+  if (!req || (branchId && req.branch_id !== branchId) || !parseGiftCardProduct(req.product_url)) {
+    return { ok: false, message: "상품권 신청을 찾을 수 없어요." };
+  }
+  if (req.status !== "purchased" || !req.point_log_id) return { ok: false, message: "승인 완료된 상품권만 지급할 수 있어요." };
+  const code = (args.code ?? "").trim();
+  if (code.length > 200 || /[\r\n]/.test(code)) return { ok: false, message: "상품권 코드를 한 줄로 입력해주세요 (최대 200자)." };
+  const note = giftCardDeliveryNote(code);
+  if (note) {
+    const { data: duplicate, error: duplicateError } = await sb.from("shop_requests").select("id")
+      .eq("status", "delivered").eq("admin_note", note).limit(1);
+    if (duplicateError) return { ok: false, message: "코드 중복 확인에 실패했어요. 다시 확인해주세요." };
+    if (duplicate?.length) return { ok: false, message: "이미 지급된 코드예요. 다른 상품권을 등록해주세요." };
+  }
+  const { data, error } = await sb.from("shop_requests")
+    .update({ status: "delivered", admin_note: note, updated_at: new Date().toISOString() })
+    .eq("id", req.id).eq("branch_id", req.branch_id).eq("status", "purchased").select("id");
+  if (error || !data?.length) return { ok: false, message: "지급 완료 처리에 실패했어요. 신청 상태를 확인해주세요." };
+  revalidateAll();
+  return { ok: true };
 }
 
 /** 상태 진행 — 구매완료→배송중→전달완료. */
@@ -129,15 +167,18 @@ export async function advanceShopStatusAction(args: {
   const sb = createSupabaseServiceClient();
   const req = await fetchRequest(sb, args.id);
   if (!req) return { ok: false, message: "신청을 찾을 수 없어요." };
+  const branchId = await getAdminBranchId();
+  if (branchId && req.branch_id !== branchId) return { ok: false, message: "다른 지점 신청이에요." };
+  if (parseGiftCardProduct(req.product_url)) return { ok: false, message: "상품권은 지급 완료 버튼을 이용해주세요." };
   if (allowed[req.status] !== args.status) {
     return { ok: false, message: "허용되지 않는 상태 변경이에요." };
   }
 
-  const { error } = await sb
+  const { data: changed, error } = await sb
     .from("shop_requests")
     .update({ status: args.status, updated_at: new Date().toISOString() })
-    .eq("id", args.id);
-  if (error) return { ok: false, message: `상태 변경 실패: ${error.message}` };
+    .eq("id", args.id).eq("status", req.status).select("id");
+  if (error || !changed?.length) return { ok: false, message: "상태가 변경되었어요. 새로고침 후 확인해주세요." };
 
   revalidateAll();
   return { ok: true };
@@ -153,30 +194,34 @@ export async function cancelShopRequestAction(args: {
   const sb = createSupabaseServiceClient();
   const req = await fetchRequest(sb, args.id);
   if (!req) return { ok: false, message: "신청을 찾을 수 없어요." };
+  const branchId = await getAdminBranchId();
+  if (branchId && req.branch_id !== branchId) return { ok: false, message: "다른 지점 신청이에요." };
   if (req.status === "delivered" || req.status === "canceled") {
     return { ok: false, message: "전달완료/취소된 신청은 취소할 수 없어요." };
   }
 
-  let refunded = false;
-  // 차감이 일어난 상태(구매완료/배송중)면 포인트 복구.
-  if (req.point_log_id && (req.status === "purchased" || req.status === "shipping")) {
-    const { error: undoErr } = await sb.rpc("garden_undo_log", {
-      p_log_id: req.point_log_id,
-    });
-    if (undoErr) return { ok: false, message: `포인트 복구 실패: ${undoErr.message}` };
-    refunded = true;
-  }
+  // 지급 완료와 취소가 동시에 진행되지 않도록 먼저 현재 상태에 대한 조건부 취소를 확보한다.
+  const { data: claimed, error: claimError } = await sb.from("shop_requests")
+    .update({ status: "canceled", updated_at: new Date().toISOString() })
+    .eq("id", args.id).eq("status", req.status).select("id");
+  if (claimError || !claimed?.length) return { ok: false, message: "이미 처리되었거나 취소하지 못했어요. 새로고침 후 확인해주세요." };
 
-  const { error } = await sb
-    .from("shop_requests")
-    .update({
-      status: "canceled",
-      // 복구 완료 후에는 동일 로그를 다시 되돌리지 않도록 연결 해제.
-      point_log_id: refunded ? null : req.point_log_id,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", args.id);
-  if (error) return { ok: false, message: `취소 실패: ${error.message}` };
+  let refunded = false;
+  if (req.point_log_id && (req.status === "purchased" || req.status === "shipping")) {
+    const { error: undoErr } = await sb.rpc("garden_undo_log", { p_log_id: req.point_log_id });
+    if (undoErr) {
+      const { error: restoreError } = await sb.from("shop_requests").update({ status: req.status, updated_at: new Date().toISOString() })
+        .eq("id", req.id).eq("status", "canceled");
+      return { ok: false, message: restoreError ? "포인트 복구 및 상태 복원 실패. 학생 포인트 내역을 확인해주세요." : "포인트 복구 실패. 신청 상태를 복원했어요." };
+    }
+    refunded = true;
+    const { error: clearError } = await sb.from("shop_requests").update({ point_log_id: null, updated_at: new Date().toISOString() })
+      .eq("id", req.id).eq("status", "canceled");
+    if (clearError) {
+      revalidateAll();
+      return { ok: false, message: "포인트 복구는 완료됐으나 기록 정리에 실패했어요. 취소 내역을 확인해주세요." };
+    }
+  }
 
   revalidateAll();
   return { ok: true, refunded };

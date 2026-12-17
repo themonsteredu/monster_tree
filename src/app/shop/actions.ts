@@ -12,8 +12,9 @@ import { STUDENT_COOKIE_NAME, verifyStudentJwt } from "@/lib/student-jwt";
 import { isAdminAuthenticated } from "../admin/auth";
 import { loadShopOpenState } from "@/lib/shop-settings";
 import { kstShortDateTime, wonToPoints } from "@/lib/types";
+import { giftCardProduct, type GiftCardBrandId } from "@/lib/shop-gift-cards";
 
-type StudentCtx = { studentId: string; branchId: string; name: string };
+type StudentCtx = { studentId: string; branchId: string; name: string; balance: number };
 
 async function getStudentCtx(): Promise<StudentCtx | null> {
   const token = (await cookies()).get(STUDENT_COOKIE_NAME)?.value;
@@ -22,12 +23,12 @@ async function getStudentCtx(): Promise<StudentCtx | null> {
   const sb = createSupabaseServiceClient();
   const { data: row } = await sb
     .from("garden_students")
-    .select("id")
+    .select("id, total_points")
     .eq("branch_id", payload.branchId)
     .eq("external_student_id", payload.studentLocalId)
     .maybeSingle();
   if (!row?.id) return null;
-  return { studentId: row.id as string, branchId: payload.branchId, name: payload.name };
+  return { studentId: row.id as string, branchId: payload.branchId, name: payload.name, balance: Number(row.total_points ?? 0) };
 }
 
 const URL_MAX = 1000;
@@ -35,7 +36,8 @@ const TEXT_MAX = 300;
 const MEMO_MAX = 500;
 
 export async function submitShopRequestAction(args: {
-  productUrl: string;
+  productUrl?: string;
+  giftCardBrand?: GiftCardBrandId;
   options?: string;
   memo?: string;
   estimatedPriceWon: number;
@@ -60,11 +62,19 @@ export async function submitShopRequestAction(args: {
     };
   }
 
-  const url = (args.productUrl ?? "").trim();
-  if (!url) return { ok: false, message: "사고 싶은 물건의 링크를 넣어주세요." };
-  if (url.length > URL_MAX) return { ok: false, message: "링크가 너무 길어요." };
-  if (!/^https?:\/\//i.test(url)) {
-    return { ok: false, message: "링크는 http:// 또는 https:// 로 시작해야 해요." };
+  const gift = args.giftCardBrand !== undefined
+    ? giftCardProduct(args.giftCardBrand, args.estimatedPriceWon)
+    : null;
+  if (args.giftCardBrand !== undefined && !gift) {
+    return { ok: false, message: "상품권 종류와 금액을 다시 선택해주세요." };
+  }
+  const url = gift?.marker ?? (args.productUrl ?? "").trim();
+  if (!gift) {
+    if (!url) return { ok: false, message: "사고 싶은 물건의 링크를 넣어주세요." };
+    if (url.length > URL_MAX) return { ok: false, message: "링크가 너무 길어요." };
+    if (!/^https?:\/\//i.test(url)) {
+      return { ok: false, message: "링크는 http:// 또는 https:// 로 시작해야 해요." };
+    }
   }
 
   const won = Math.trunc(Number(args.estimatedPriceWon));
@@ -73,9 +83,10 @@ export async function submitShopRequestAction(args: {
   }
   if (won > 100_000_000) return { ok: false, message: "금액이 너무 커요." };
 
-  const options = (args.options ?? "").trim().slice(0, TEXT_MAX) || null;
+  const options = gift ? null : (args.options ?? "").trim().slice(0, TEXT_MAX) || null;
   const memo = (args.memo ?? "").trim().slice(0, MEMO_MAX) || null;
-  const pointCost = wonToPoints(won);
+  const pointCost = gift?.pointCost ?? wonToPoints(won);
+  if (gift && ctx.balance < pointCost) return { ok: false, message: "포인트가 부족해요. 포인트를 모은 뒤 신청해주세요." };
 
   const sb = createSupabaseServiceClient();
   const { error } = await sb.from("shop_requests").insert({

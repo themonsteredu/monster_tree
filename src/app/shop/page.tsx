@@ -14,6 +14,7 @@ import { isAdminAuthenticated } from "../admin/auth";
 import { getAdminBranchId } from "@/lib/branch";
 import { loadShopOpenState } from "@/lib/shop-settings";
 import type { ShopRequest } from "@/lib/types";
+import { giftCardDeliveryCode } from "@/lib/shop-gift-cards";
 import { ShopClient } from "./ShopClient";
 
 export const dynamic = "force-dynamic";
@@ -51,9 +52,14 @@ export default async function ShopPage() {
           "id, student_id, branch_id, student_name_snapshot, product_url, options, memo, estimated_price_won, point_cost, status, point_log_id, admin_note, requested_at, approved_at, updated_at",
         )
         .eq("student_id", studentId)
+        .eq("branch_id", payload.branchId)
         .order("requested_at", { ascending: false })
         .limit(100);
-      requests = (data as ShopRequest[] | null) ?? [];
+      requests = ((data as ShopRequest[] | null) ?? []).map((r) => ({
+        ...r,
+        // 미지급 코드 및 일반 관리자 메모는 학생 클라이언트에 전달하지 않는다.
+        admin_note: giftCardDeliveryCode(r) ? r.admin_note : null,
+      }));
     }
   }
 

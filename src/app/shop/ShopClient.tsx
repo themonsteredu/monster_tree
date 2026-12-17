@@ -16,6 +16,7 @@ import {
   type ShopRequestStatus,
 } from "@/lib/types";
 import { submitShopRequestAction, cancelMyShopRequestAction } from "./actions";
+import { GIFT_CARD_BRANDS, giftCardProduct, parseGiftCardProduct, giftCardDeliveryCode, giftCardStatusLabel, type GiftCardBrandId } from "@/lib/shop-gift-cards";
 
 const STATUS_STYLE: Record<ShopRequestStatus, string> = {
   requested: "bg-amber-100 text-amber-800",
@@ -39,6 +40,8 @@ export function ShopClient({
   openInfo: ShopOpenState;
 }) {
   const router = useRouter();
+  const [kind, setKind] = useState<"product" | "gift">("product");
+  const [giftBrand, setGiftBrand] = useState<GiftCardBrandId>("cu");
   const [url, setUrl] = useState("");
   const [options, setOptions] = useState("");
   const [memo, setMemo] = useState("");
@@ -50,6 +53,8 @@ export function ShopClient({
   const wonNum = Math.max(0, Math.trunc(Number(priceWon) || 0));
   const needPoints = wonToPoints(wonNum);
   const enough = needPoints > 0 && needPoints <= balance;
+  const selectedGift = kind === "gift" ? giftCardProduct(giftBrand, wonNum) : null;
+  const brand = GIFT_CARD_BRANDS.find((b) => b.id === giftBrand) ?? GIFT_CARD_BRANDS[0];
 
   const requests = initialRequests;
   const sortedByRecent = useMemo(
@@ -76,7 +81,15 @@ export function ShopClient({
       setError("지금은 상점이 닫혀 있어서 신청할 수 없어요.");
       return;
     }
-    if (!/^https?:\/\//i.test(url.trim())) {
+    if (kind === "gift" && !selectedGift) {
+      setError("상품권 금액을 선택해주세요.");
+      return;
+    }
+    if (kind === "gift" && !adminMode && !enough) {
+      setError("포인트가 부족해요. 포인트를 모은 뒤 신청해주세요.");
+      return;
+    }
+    if (kind === "product" && !/^https?:\/\//i.test(url.trim())) {
       setError("사고 싶은 물건의 링크를 http:// 또는 https:// 로 넣어주세요.");
       return;
     }
@@ -95,8 +108,9 @@ export function ShopClient({
 
     startTransition(async () => {
       const res = await submitShopRequestAction({
-        productUrl: url.trim(),
-        options: options.trim() || undefined,
+        productUrl: kind === "product" ? url.trim() : undefined,
+        giftCardBrand: kind === "gift" ? giftBrand : undefined,
+        options: kind === "product" ? options.trim() || undefined : undefined,
         memo: memo.trim() || undefined,
         estimatedPriceWon: wonNum,
       });
@@ -152,7 +166,7 @@ export function ShopClient({
 
         <p className="text-sm text-gray-600 mb-4 leading-relaxed">
           모은 사과 포인트로 갖고 싶은 물건을 신청해요. 원장님이 대신 결제해서
-          학원으로 받아 전달해 줘요. <b className="text-amber-700">1P = {POINT_TO_WON}원</b>
+          상품이나 상품권을 전달해 줘요. <b className="text-amber-700">1P = {POINT_TO_WON}원</b>
         </p>
 
         {/* 오픈 기간 안내 — 닫힘 배너 / 마감 임박 칩 */}
@@ -183,6 +197,34 @@ export function ShopClient({
         {/* 신청 폼 — 닫힘 상태에서는 숨김 (테스트 모드는 로컬 확인용으로 유지) */}
         {(openInfo.open || adminMode) && (
         <div className="bg-white rounded-2xl border border-amber-100 shadow-sm p-4 mb-5">
+          <div className="grid grid-cols-2 gap-2 mb-4" role="group" aria-label="신청 종류">
+            {([{id: "product", label: "일반 상품"}, {id: "gift", label: "상품권 · 기프트카드"}] as const).map((tab) => (
+              <button key={tab.id} type="button" aria-pressed={kind === tab.id} disabled={pending} onClick={() => { setKind(tab.id); resetForm(); setError(null); setDone(null); }} className={`rounded-xl py-2.5 px-2 text-sm font-bold border ${kind === tab.id ? "bg-amber-500 border-amber-500 text-white" : "bg-white border-gray-200 text-gray-600"}`}>{tab.label}</button>
+            ))}
+          </div>
+          {kind === "gift" ? (
+            <div className="mb-3">
+              <p className="text-xs font-bold text-gray-500 mb-2">상품권 종류</p>
+              <div className="grid grid-cols-2 gap-2 mb-4">
+                {GIFT_CARD_BRANDS.map((b) => (
+                  <button key={b.id} type="button" aria-pressed={giftBrand === b.id} disabled={pending} onClick={() => { setGiftBrand(b.id); setPriceWon(""); setError(null); }} className={`text-left rounded-xl border-2 p-3 transition ${giftBrand === b.id ? "border-amber-500 bg-amber-50" : "border-gray-200 bg-white"}`}>
+                    <div className="flex items-center justify-between mb-2"><span className="rounded-md px-2 py-1 text-white font-bold text-sm" style={{ background: b.color }}>{b.label}</span>{giftBrand === b.id && <span aria-hidden="true" className="text-amber-600 font-bold">✓</span>}</div>
+                    <span className="text-xs text-gray-600">{b.category === "편의점" ? "편의점 상품권" : "기프트카드"}</span>
+                  </button>
+                ))}
+              </div>
+              <p className="text-xs font-bold text-gray-500 mb-2">교환 금액</p>
+              <div className="grid grid-cols-2 gap-2">
+                {brand.amounts.map((amount) => (
+                  <button key={amount} type="button" aria-pressed={wonNum === amount} disabled={pending} onClick={() => { setPriceWon(String(amount)); setError(null); }} className={`rounded-xl border-2 p-3 text-left ${wonNum === amount ? "border-amber-500 bg-amber-50" : "border-gray-200"}`}>
+                    <span className="block font-bold text-gray-900">{amount.toLocaleString("ko-KR")}원</span>
+                    <span className="text-sm text-amber-700 font-bold">{wonToPoints(amount)}P</span>
+                  </button>
+                ))}
+              </div>
+              <p className="mt-2 text-xs text-gray-500">원장님이 구매 가능한 상품권을 확인한 뒤 지급해요.</p>
+            </div>
+          ) : (<>
           <label className="block text-xs font-bold text-gray-500 mb-1">
             사고 싶은 물건 링크
           </label>
@@ -213,6 +255,7 @@ export function ShopClient({
             placeholder="예: 12000"
             className="w-full mb-2 px-3 py-2 rounded-lg border border-gray-200 text-sm focus:outline-none focus:border-amber-400"
           />
+          </>)}
           {wonNum > 0 && (
             <p
               className={`text-sm mb-3 font-semibold ${enough ? "text-amber-700" : "text-rose-600"}`}
@@ -247,8 +290,9 @@ export function ShopClient({
           )}
 
           <button
+            type="button"
             onClick={handleSubmit}
-            disabled={pending}
+            disabled={pending || (kind === "gift" && (!selectedGift || (!adminMode && !enough)))}
             className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-600 active:scale-[0.99] text-white font-extrabold text-base transition disabled:opacity-60"
           >
             {pending ? "신청 중…" : "신청하기"}
@@ -276,20 +320,26 @@ export function ShopClient({
                   <span
                     className={`px-2 py-0.5 rounded-full text-xs font-bold ${STATUS_STYLE[r.status]}`}
                   >
-                    {SHOP_STATUS_LABEL[r.status]}
+                    {parseGiftCardProduct(r.product_url) ? giftCardStatusLabel(r.status) : SHOP_STATUS_LABEL[r.status]}
                   </span>
                   <span className="text-sm font-bold text-amber-700">
                     {r.point_cost}P
                   </span>
                 </div>
-                <a
-                  href={r.product_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="block text-sm text-blue-600 underline break-all"
-                >
-                  {r.product_url}
-                </a>
+                {parseGiftCardProduct(r.product_url) ? (
+                  <div className="text-sm font-bold text-gray-900">{parseGiftCardProduct(r.product_url)?.label}</div>
+                ) : (
+                  <a href={r.product_url} target="_blank" rel="noopener noreferrer" className="block text-sm text-blue-600 underline break-all">{r.product_url}</a>
+                )}
+                {giftCardDeliveryCode(r) && (
+                  <div className="mt-2 p-3 rounded-lg border border-emerald-200 bg-emerald-50">
+                    <p className="text-xs font-semibold text-emerald-800 mb-1">내 상품권 코드 · 다른 사람과 공유하지 마세요</p>
+                    <p className="font-mono text-sm font-bold break-all select-all">{giftCardDeliveryCode(r)}</p>
+                  </div>
+                )}
+                {parseGiftCardProduct(r.product_url) && r.status === "delivered" && !giftCardDeliveryCode(r) && (
+                  <p className="mt-1 text-xs font-medium text-emerald-700">원장님이 직접 전달했어요.</p>
+                )}
                 {r.options && (
                   <p className="text-xs text-gray-500 mt-1">옵션: {r.options}</p>
                 )}
