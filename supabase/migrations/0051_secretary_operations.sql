@@ -32,6 +32,10 @@ declare
   checked jsonb;
   txn json;
   target uuid;
+  kind text := p_args->>'kind';
+  patch jsonb := p_args->'patch';
+  selectors jsonb;
+  affected integer;
 begin
   if p_branch is null or trim(p_branch) = '' or p_revision is null or length(p_revision) <> 64 then
     raise exception 'invalid_request';
@@ -52,7 +56,105 @@ begin
   end loop;
   rowid := (p_snapshot->'row'->>'id')::uuid;
 
-  if p_op in ('shop.approve','shop.cancel','shop.ship','shop.deliver') then
+  if p_op in ('catalog.add','catalog.update','catalog.delete') then
+    if p_op='catalog.add' and kind='quiz' then
+      insert into quiz_questions(category,grade,question,option_1,option_2,option_3,option_4,
+        correct_answer,explanation,difficulty,is_active,is_approved,approved_at)
+      select category,grade,question,option_1,option_2,option_3,option_4,
+        correct_answer,explanation,difficulty,true,true,now()
+      from jsonb_populate_record(null::public.quiz_questions,patch)
+      returning id into rowid;
+      selectors := jsonb_build_object('id',rowid);
+    elsif p_op='catalog.delete' and kind='quiz' then
+      selectors := jsonb_build_object('id',p_snapshot->'row'->'id');
+      delete from public.quiz_questions t where id=(selectors->>'id')::uuid and to_jsonb(t) @> (p_snapshot->'row');
+    elsif p_op='catalog.update' and kind='quiz' then
+      selectors := jsonb_build_object('id',p_snapshot->'row'->'id');
+      update public.quiz_questions as t set
+        category=v.category,
+        grade=v.grade,
+        question=v.question,
+        option_1=v.option_1,
+        option_2=v.option_2,
+        option_3=v.option_3,
+        option_4=v.option_4,
+        correct_answer=v.correct_answer,
+        explanation=v.explanation,
+        difficulty=v.difficulty,
+        is_active=v.is_active,
+        is_approved=v.is_approved,
+        approved_at=case when not t.is_approved and v.is_approved then now() when not v.is_approved then null else t.approved_at end
+        from jsonb_populate_record(null::public.quiz_questions, (p_snapshot->'row') || patch) as v
+        where to_jsonb(t) @> (p_snapshot->'row');
+    elsif p_op='catalog.update' and kind='building' then
+      selectors := jsonb_build_object('id',p_snapshot->'row'->'id');
+      update public.village_buildings as t set
+        position_top=v.position_top,
+        position_left=v.position_left,
+        position_right=v.position_right,
+        size=v.size,
+        rotation=v.rotation,
+        description=v.description,
+        is_ready=v.is_ready,
+        is_visible=v.is_visible, updated_at=now()
+        from jsonb_populate_record(null::public.village_buildings, (p_snapshot->'row') || patch) as v
+        where to_jsonb(t) @> (p_snapshot->'row');
+    elsif p_op='catalog.update' and kind='decoration' then
+      selectors := jsonb_build_object('id',p_snapshot->'row'->'id');
+      update public.decoration_items as t set
+        name=v.name,
+        category=v.category,
+        price=v.price,
+        default_width_percent=v.default_width_percent,
+        is_active=v.is_active, updated_at=now()
+        from jsonb_populate_record(null::public.decoration_items, (p_snapshot->'row') || patch) as v
+        where to_jsonb(t) @> (p_snapshot->'row');
+    elsif p_op='catalog.update' and kind='species' then
+      selectors := jsonb_build_object('id',p_snapshot->'row'->'id');
+      update public.monster_species as t set
+        name=v.name,
+        description=v.description,
+        hide_name=v.hide_name,
+        display_order=v.display_order,
+        is_active=v.is_active, updated_at=now()
+        from jsonb_populate_record(null::public.monster_species, (p_snapshot->'row') || patch) as v
+        where to_jsonb(t) @> (p_snapshot->'row');
+    elsif p_op='catalog.update' and kind='stage' then
+      selectors := jsonb_build_object('species_id',p_snapshot->'row'->'species_id','stage',p_snapshot->'row'->'stage');
+      update public.monster_stage_images as t set
+        stage_name=v.stage_name,
+        required_exp=v.required_exp, updated_at=now()
+        from jsonb_populate_record(null::public.monster_stage_images, (p_snapshot->'row') || patch) as v
+        where to_jsonb(t) @> (p_snapshot->'row');
+    elsif p_op='catalog.update' and kind='tree' then
+      selectors := jsonb_build_object('stage',p_snapshot->'row'->'stage');
+      update public.garden_tree_stages as t set
+        scale=v.scale,
+        offset_x=v.offset_x,
+        offset_y=v.offset_y, updated_at=now()
+        from jsonb_populate_record(null::public.garden_tree_stages, (p_snapshot->'row') || patch) as v
+        where to_jsonb(t) @> (p_snapshot->'row');
+    elsif p_op='catalog.update' and kind='gallery' then
+      selectors := jsonb_build_object('id',p_snapshot->'row'->'id');
+      update public.garden_avatar_gallery as t set
+        active=v.active,
+        price=v.price,
+        is_style_ref=v.is_style_ref,
+        position=v.position
+        from jsonb_populate_record(null::public.garden_avatar_gallery, (p_snapshot->'row') || patch) as v
+        where to_jsonb(t) @> (p_snapshot->'row');
+    elsif p_op='catalog.update' and kind='season' then
+      selectors := jsonb_build_object('id',p_snapshot->'row'->'id');
+      update public.village_settings as t set
+        season=v.season, updated_at=now()
+        from jsonb_populate_record(null::public.village_settings, (p_snapshot->'row') || patch) as v
+        where to_jsonb(t) @> (p_snapshot->'row');
+    else raise exception 'unsupported';
+    end if;
+    get diagnostics affected = row_count;
+    if affected<>1 or selectors is null then raise exception 'stale'; end if;
+    checked := jsonb_build_object('kind',kind,'op',p_op,'keys',selectors,'patch',patch);
+  elsif p_op in ('shop.approve','shop.cancel','shop.ship','shop.deliver') then
     select * into orders from shop_requests where id=rowid and branch_id=p_branch for update;
     if not found or not (to_jsonb(orders) @> (p_snapshot->'row')) or student.id is distinct from orders.student_id then
       raise exception 'stale';

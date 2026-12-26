@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { parseGiftCardProduct, giftCardStatusLabel } from './shop-gift-cards';
-import { SHOP_STATUS_LABEL, type ShopRequestStatus, SUGGESTION_REPLY_MAX } from './types';
+import { QUIZ_MATH_GRADES, SHOP_STATUS_LABEL, type ShopRequestStatus, SUGGESTION_REPLY_MAX } from './types';
 
 type Row = Record<string, any>;
 type Input = {
   op: string; name?: string; names?: string[]; delta?: number; id?: string;
   gift?: boolean; brand?: string; amount?: number; status?: string;
   from?: string; until?: string; className?: string; externalId?: number; grade?: string;
+  kind?: string; patch?: Row;
   reply?: string; days?: number | null; all?: boolean;
 };
 export type Command = {
@@ -116,8 +117,125 @@ async function planShop(db: SupabaseClient, branch: string, x: Input) {
   throw new ReviewError('상품 종류와 현재 상태를 확인해 주세요.');
 }
 
+// All tables here are shared across branches in the village admin. Keep their
+// global edits separate from branch-scoped students and insist on explicit review.
+type Catalog = { table:string; title:string; keys:string; fields:string };
+const catalogs: Record<string, Catalog> = {
+  quiz: { table:'quiz_questions', title:'퀴즈', keys:'id', fields:'category,grade,question,option_1,option_2,option_3,option_4,correct_answer,explanation,difficulty,is_active,is_approved' },
+  building: { table:'village_buildings', title:'건물', keys:'id,name', fields:'position_top,position_left,position_right,size,rotation,description,is_ready,is_visible' },
+  decoration: { table:'decoration_items', title:'마당 소품', keys:'id', fields:'name,category,price,default_width_percent,is_active' },
+  species: { table:'monster_species', title:'몬스터', keys:'id', fields:'name,description,hide_name,display_order,is_active' },
+  stage: { table:'monster_stage_images', title:'몬스터 단계', keys:'species_id,stage', fields:'stage_name,required_exp' },
+  tree: { table:'garden_tree_stages', title:'사과나무', keys:'stage', fields:'scale,offset_x,offset_y' },
+  gallery: { table:'garden_avatar_gallery', title:'아바타', keys:'id,label', fields:'active,price,is_style_ref,position' },
+  season: { table:'village_settings', title:'마을 시즌', keys:'id', fields:'season' },
+};
+const labels: Record<string,string> = {
+  category:'분류',grade:'학년',question:'문제',option_1:'①',option_2:'②',option_3:'③',option_4:'④',
+  correct_answer:'정답',explanation:'해설',difficulty:'난이도',is_active:'활성',is_approved:'검수 완료',
+  position_top:'위',position_left:'왼쪽',position_right:'오른쪽',size:'크기',rotation:'회전',description:'설명',
+  is_ready:'개방',is_visible:'표시',name:'이름',price:'가격',default_width_percent:'기본 폭(%)',hide_name:'이름 숨김',
+  display_order:'순서',stage_name:'단계 이름',required_exp:'필요 경험치',scale:'배율',offset_x:'가로',offset_y:'세로',
+  active:'활성',is_style_ref:'스타일 참조',position:'위치',season:'시즌',
+};
+const fieldText = (value: any) => typeof value === 'boolean' ? value ? '예' : '아니요'
+  : value == null ? '없음' : typeof value === 'object' ? JSON.stringify(value,stable) : clean(String(value));
+const bounded = (n: unknown, min:number, max:number) => typeof n === 'number' && Number.isFinite(n) && n>=min && n<=max;
+const integer = (n: unknown, max:number) => Number.isInteger(n) && bounded(n,0,max);
+const words = (v: unknown, max:number, min=1) => typeof v==='string' && v.trim().length>=min && v.length<=max;
+const percent = (v:unknown) => typeof v==='string' && /^-?\d+(?:\.\d+)?%$/.test(v) && bounded(parseFloat(v),-100,200);
+function validField(kind:string,key:string,v:any) {
+  switch (key) {
+    case 'question': return words(v,1000);
+    case 'option_1': case 'option_2': case 'option_3': case 'option_4': return words(v,300);
+    case 'correct_answer': return integer(v,4) && v>0;
+    case 'explanation': return v===null || words(v,2000,0);
+    case 'difficulty': return ['easy','medium','hard'].includes(v);
+    case 'category': return (kind==='quiz' ? ['math','general','nonsense'] : ['insect','flower','furniture','plant','misc']).includes(v);
+    case 'grade': return ['all',...QUIZ_MATH_GRADES].includes(v);
+    case 'name': case 'season': return words(v,40);
+    case 'stage_name': return words(v,30);
+    case 'description': return words(v,200,0);
+    case 'price': return integer(v,kind==='gallery'?100000:1000000);
+    case 'required_exp': return integer(v,100000);
+    case 'display_order': return integer(v,9999);
+    case 'default_width_percent': return bounded(v,1,80);
+    case 'rotation': return bounded(v,-180,180);
+    case 'scale': return bounded(v,0.5,1.5);
+    case 'offset_x': case 'offset_y': return bounded(v,-50,50);
+    case 'position_left': case 'position_right': return v===null || percent(v);
+    case 'position_top': case 'size': return percent(v);
+    case 'position': return v && bounded(v.x,0,100) && bounded(v.y,0,100) &&
+      bounded(v.scaleX,10,200) && bounded(v.scaleY,10,200) && Object.keys(v).length===4;
+    default: return typeof v === 'boolean';
+  }
+}
+function catalogFor(kind?:string) {
+  if (!kind || !Object.hasOwn(catalogs,kind)) throw new ReviewError(stale);
+  return catalogs[kind];
+}
+function catalogId(kind:string, row:Row):string {
+  if (kind==='tree') return String(row.stage);
+  if (kind==='stage') return String(row.species_id).slice(0,8)+'-'+row.stage;
+  return String(row.id).slice(0,8);
+}
+function catalogSummary(kind:string, row:Row) {
+  const title = row.name || row.label || row.question || row.stage_name || row.season || row.stage+'단계';
+  const values = catalogs[kind].fields.split(',').filter(k => !['name','question','stage_name','season'].includes(k) && row[k] != null);
+  return '#'+catalogId(kind,row)+' '+clean(title)+' · '+values.map(k=>labels[k]+' '+fieldText(row[k])).join(' · ');
+}
+async function planCatalog(db:SupabaseClient,x:Input) {
+  const kind = x.kind || '';
+  const spec = catalogFor(kind);
+  const add = x.op==='catalog.add', remove = x.op==='catalog.delete';
+  if ((add || remove) && kind!=='quiz') throw new ReviewError(stale);
+  const title = '전 지점 공통 '+spec.title;
+  let row: Row | null = null;
+  if (!add) {
+    const order = kind==='quiz' || kind==='season' ? 'created_at' : spec.keys.split(',')[0];
+    const rows = await many(db.from(spec.table).select(spec.keys+','+spec.fields)
+      .order(order,{ascending:kind!=='quiz'}).limit(kind==='season'?1:1000));
+    const selected = rows.filter(r=>!x.id || catalogId(kind,r)===x.id);
+    if (x.op==='catalog.list') return list(title,selected.map(r=>catalogSummary(kind,r)));
+    if (!x.id && kind!=='season') throw new ReviewError('목록의 #번호를 지정해 주세요.');
+    row = only(selected,spec.title);
+  }
+  if (remove && row) return review(title+' 삭제',[catalogSummary(kind,row),'삭제한 퀴즈는 복구할 수 없어요.'],{row},{kind});
+  if (!add && x.op!=='catalog.update') throw new ReviewError(stale);
+  const patch:Row = {...x.patch};
+  if (add) Object.assign(patch,{is_active:true,is_approved:true});
+  const fields = spec.fields.split(',');
+  const changes = Object.keys(patch);
+  if (!changes.length || !changes.every(k=>fields.includes(k) && validField(kind,k,patch[k])))
+    throw new ReviewError('항목과 변경할 값의 범위를 확인해 주세요.');
+  if (kind==='quiz') {
+    const next={...row,...patch};
+    if (!fields.filter(k=>k!=='explanation').every(k=>validField(kind,k,next[k])) ||
+        (next.category==='math') === (next.grade==='all')) throw new ReviewError('학년·문제·보기 4개와 정답 번호를 확인해 주세요.');
+  }
+  const lines = row ? ['#'+catalogId(kind,row)+' '+(row.question || row.name || row.stage_name || row.label || spec.title)] : [];
+  for (const k of changes.sort()) lines.push(labels[k]+' '+(row ? fieldText(row[k])+' → ' : '')+fieldText(patch[k]));
+  return review(title+(add?' 추가':' 수정'),lines,{row},{kind,patch});
+}
+
+async function readCatalog(db: SupabaseClient, x: Input, expected: Row) {
+  const spec = catalogFor(x.kind);
+  verify(expected.kind===x.kind && expected.op===x.op);
+  let q = db.from(spec.table).select(spec.keys+','+spec.fields);
+  for (const key of Object.keys(expected.keys)) q=q.eq(key,expected.keys[key]);
+  const rows=await many(q);
+  if (x.op==='catalog.delete') {
+    verify(rows.length===0);
+    return '공통 퀴즈 삭제를 확인했어요.';
+  }
+  const saved=only(rows,spec.title);
+  verify(Object.entries(expected.patch).every(([k,v])=>JSON.stringify(saved[k],stable)===JSON.stringify(v,stable)));
+  return '전 지점 공통 '+spec.title+' #'+catalogId(x.kind!,saved)+' 저장을 확인했어요.';
+}
+
 async function plan(db: SupabaseClient, cmd: Command): Promise<Plan | { reply: string }> {
   const { branch, input: x } = cmd;
+  if (x.op.startsWith('catalog.')) return planCatalog(db,x);
   if (x.id && !/^[0-9a-f]{8,32}$/.test(x.id)) throw new ReviewError('목록의 #번호를 확인해 주세요.');
   if (x.op.startsWith('shop.')) return planShop(db, branch, x);
   if (x.op === 'alerts.list' || x.op === 'alerts.read') {
@@ -160,8 +278,11 @@ async function plan(db: SupabaseClient, cmd: Command): Promise<Plan | { reply: s
     return review('마을 학생 등록', [x.name, x.grade || '학년 미지정'], {}, { name:x.name, externalId:x.externalId, grade:x.grade || null });
   }
   if (x.op === 'points.add') {
-    if (!x.names?.length || x.names.length > 100 || !x.delta || !Number.isInteger(x.delta) || Math.abs(x.delta)>10000) throw new ReviewError('학생과 적립할 포인트 수를 확인해 주세요.');
-    const students = x.names.map(name => only(people.filter(s => s.name === name && s.is_active), name + ' 학생'));
+    const group = x.all || !!x.className;
+    if (group && (x.names?.length || x.id || x.name || (x.className && x.all))) throw new ReviewError(stale);
+    if ((!group && !x.names?.length) || !x.delta || !Number.isInteger(x.delta) || Math.abs(x.delta)>10000) throw new ReviewError('학생과 적립할 포인트 수를 확인해 주세요.');
+    const students = group ? people.filter(s=>s.is_active && (x.all || s.class_name===x.className)) : x.names!.map(name => only(people.filter(s => s.name === name && s.is_active), name + ' 학생'));
+    if (!students.length || students.length>100) throw new ReviewError('수령 대기 포인트는 학생 1~100명에게 등록할 수 있어요.');
     if (new Set(students.map(s => s.id)).size !== students.length) throw new ReviewError(stale);
     return review('마을 포인트 대기 등록', students.map(s => person(s) + ' · ' + x.delta + 'P'), { students }, { delta:x.delta });
   }
@@ -204,15 +325,16 @@ function verify(condition: boolean): asserts condition {
 // through fresh no-store requests, also on a retry after a lost HTTP response.
 async function readBack(db: SupabaseClient, cmd: Command, expected: Row) {
   const { input: x, branch } = cmd;
+  if (x.op.startsWith('catalog.')) return readCatalog(db,x,expected);
   const agree = (a: Row, b: Row) => Object.keys(b).every(k => a?.[k] === b[k]);
   const scoped = (table: string, cols: string) => db.from(table).select(cols).eq('branch_id',branch);
   const getStudent = async (id: string) => only(await many(scoped('garden_students',studentColumns).eq('id',id)), '학생');
   if (x.op === 'points.add') {
     const targets: Row[] = expected.pending;
-    verify(targets.length === x.names?.length && targets.length > 0);
+    verify(targets.length > 0 && (x.all || !!x.className || targets.length === x.names?.length));
     const pending = await many(db.from('garden_pending_points').select('id,student_id,points').in('id',targets.map(t=>t.id)));
-    const people = await many(scoped('garden_students','id,name').in('id',targets.map(t=>t.student_id)));
-    verify(targets.every(t => t.points === x.delta && pending.some(r => agree(r,t)) && people.some(p=>p.id === t.student_id && x.names?.includes(p.name))));
+    const people = await many(scoped('garden_students','id,name,class_name').in('id',targets.map(t=>t.student_id)));
+    verify(targets.every(t => t.points === x.delta && pending.some(r => agree(r,t)) && people.some(p=>p.id === t.student_id && (x.all || (x.className && p.class_name===x.className) || x.names?.includes(p.name)))));
     return people.map(s=>s.name).join(', ') + ' · 각 ' + x.delta + 'P 수령 대기 등록을 확인했어요.';
   }
   if (x.op === 'points.cancel') {

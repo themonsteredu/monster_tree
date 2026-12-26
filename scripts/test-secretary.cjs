@@ -57,6 +57,24 @@ async function main(){
     await pg.exec(migration('0009')+migration('0010')+migration('0012')+migration('0035').split('update public.village_buildings')[0]);
     await pg.exec('alter table garden_suggestions add column reply_seen boolean default true;');
     await pg.exec(migration('0040')+migration('0047')+migration('0048')+migration('0051'));
+    await pg.exec(migration('0037').split('-- 출제 쿼리')[0]);
+    await pg.exec(`
+      create table village_settings(id uuid primary key default gen_random_uuid(),season text,created_at timestamptz default now(), updated_at timestamptz);
+      insert into village_settings(season) values('여름');
+      create table village_buildings(id uuid primary key,name text,position_top text,position_left text,position_right text,size text,
+        rotation numeric,description text,is_ready boolean,is_visible boolean,updated_at timestamptz);
+      insert into village_buildings(id,name,size) values ('12000000-0000-4000-8000-000000000001','가상 빌딩','25%');
+      create table garden_tree_stages(stage integer primary key,scale numeric,offset_x numeric,offset_y numeric,updated_at timestamptz);
+      insert into garden_tree_stages(stage,scale) values(2,1);
+      create table monster_stage_images(species_id uuid,stage int,stage_name text,required_exp int,updated_at timestamptz);
+      insert into monster_stage_images(species_id,stage,stage_name) values('13000000-0000-4000-8000-000000000001',2,'가상 단계');
+      create table monster_species(id uuid,name text,description text,hide_name boolean,display_order int,is_active boolean,updated_at timestamptz);
+      insert into monster_species(id,name) values ('14000000-0000-4000-8000-000000000001','가상종');
+      create table garden_avatar_gallery(id uuid,label text,active boolean,price int,is_style_ref boolean,position jsonb);
+      insert into garden_avatar_gallery(id,label) values ('15000000-0000-4000-8000-000000000001','가상 아이템');
+      create table decoration_items(id uuid,name text,category text,price int,default_width_percent numeric,is_active boolean,updated_at timestamptz);
+      insert into decoration_items(id,name) values ('16000000-0000-4000-8000-000000000001','가상 소품');
+    `);
     const student='10000000-0000-4000-8000-000000000001';
     const foreign='40000000-0000-4000-8000-000000000004';
     await pg.exec(`
@@ -141,7 +159,36 @@ async function main(){
     await apply({op:'suggest.block',...target,days:2});
     await apply({op:'suggest.unblock',...target});
     await apply({op:'alerts.read',all:true});
+    await apply({op:'student.class',name:'가상달',className:'시험반'});
+    const group=await apply({op:'points.add',className:'시험반',delta:9});
+    assert.equal((await call(group.cmd)).verified,true);
+    assert.equal((await pg.query('select count(*)::int as n from garden_pending_points')).rows[0].n,2);
+    await apply({op:'points.add',all:true,delta:6});
+    assert.equal((await pg.query('select count(*)::int as n from garden_pending_points')).rows[0].n,4);
     assert.equal(await balance(foreign),900);
+    const quiz={category:'math',grade:'elementary_3',difficulty:'medium',question:'1+1?',option_1:'1',option_2:'2',option_3:'3',option_4:'4',correct_answer:2};
+    const created=await apply({op:'catalog.add',kind:'quiz',patch:quiz});
+    assert.equal((await call(created.cmd)).verified,true);
+    const quizzes=(await pg.query('select id from quiz_questions')).rows;
+    assert.equal(quizzes.length,1);
+    const qid=quizzes[0].id.slice(0,8);
+    const edit={op:'catalog.update',kind:'quiz',id:qid};
+    const obsolete=await prepare({...edit,patch:{is_active:false}});
+    await apply({...edit,patch:{is_approved:false}});
+    assert.equal((await call(obsolete)).status,409);
+    assert.equal((await call(command({...edit,patch:{correct_answer:5}}))).status,409);
+    await apply({...edit,patch:{is_approved:true,question:'2+1?',correct_answer:3}});
+    await apply({op:'catalog.delete',kind:'quiz',id:qid});
+    assert.equal((await call(created.cmd)).status,409);
+    for(const [kind,id,patch] of [
+      ['building','12000000',{size:'30%'}],['stage','13000000-2',{required_exp:55}],['tree','2',{scale:1.25}],
+      ['season',undefined,{season:'겨울'}],['species','14000000',{hide_name:true}],['decoration','16000000',{price:25}],
+      ['gallery','15000000',{price:40,position:{x:10,y:20,scaleX:80,scaleY:80}}]
+    ]) {
+      await apply({op:'catalog.update',kind,id,patch});
+      assert.match((await call(command({op:'catalog.list',kind}))).reply,/전 지점 공통/);
+    }
+    assert.equal((await call(command({op:'catalog.update',kind:'gallery',id:'15000000',patch:{image_url:'invalid'}}))).status,409);
     console.log('Tree bridge · in-memory Postgres transactions, branch/auth, preview, concurrency, stale targets, independent readback, retries, shop refund, points, student, harvest, suggestions, alerts passed');
   }finally{await pg.close();}
 }
